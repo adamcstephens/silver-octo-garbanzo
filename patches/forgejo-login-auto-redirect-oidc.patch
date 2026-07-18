@@ -1,0 +1,183 @@
+From 44d13c342d17eb14b3234ee58a5713781d273c55 Mon Sep 17 00:00:00 2001
+From: Claude <quick.gear7849@valkor.net>
+Date: Sat, 18 Jul 2026 13:10:38 +0000
+Subject: [PATCH] feat(auth): auto-redirect /user/login to OIDC when configured
+
+When at least one OAuth2/OIDC provider is active, /user/login now redirects
+straight to the provider sign-in URL instead of rendering the login page, so
+users are not required to click the provider button. The behaviour can be
+disabled per-request with ?autologin=false, which also renders the regular
+login form (internal/password sign-in).
+
+To avoid a redirect loop, OAuth callback failures now bounce back to
+/user/login?autologin=false so the error is shown on the login form.
+---
+ routers/web/auth/auth.go        | 26 ++++++++++++++++++++++++++
+ routers/web/auth/auth_test.go   | 29 +++++++++++++++++++++++++++++
+ routers/web/auth/oauth.go       |  6 ++++--
+ tests/integration/oauth_test.go | 27 ++++++++++++++++++++++++++-
+ 4 files changed, 85 insertions(+), 3 deletions(-)
+
+diff --git a/routers/web/auth/auth.go b/routers/web/auth/auth.go
+index 723edff..c6047a2 100644
+--- a/routers/web/auth/auth.go
++++ b/routers/web/auth/auth.go
+@@ -170,6 +170,23 @@ func CheckAutoLogin(ctx *context.Context) bool {
+ 	return false
+ }
+ 
++// oauth2AutoLoginRedirectURL returns the URL that the sign-in page should
++// immediately redirect to in order to start an OAuth2/OIDC login, or an empty
++// string when the login page should be rendered normally.
++//
++// When at least one OAuth2 provider is active the first one is used, so the
++// user does not have to click the provider button on the login page. The
++// behaviour is skipped when disabled is true (set from ?autologin=false) so
++// there is always a way to reach the regular login form.
++func oauth2AutoLoginRedirectURL(providers []oauth2.Provider, disabled bool) string {
++	if disabled || len(providers) == 0 {
++		return ""
++	}
++	// redirect_to is preserved separately via the redirect_to cookie set in
++	// CheckAutoLogin, matching how the provider buttons on the page behave.
++	return setting.AppSubURL + "/user/oauth2/" + url.PathEscape(providers[0].DisplayName())
++}
++
+ // SignIn render sign in page
+ func SignIn(ctx *context.Context) {
+ 	ctx.Data["Title"] = ctx.Tr("sign_in")
+@@ -188,6 +205,15 @@ func SignIn(ctx *context.Context) {
+ 		ctx.ServerError("UserSignIn", err)
+ 		return
+ 	}
++
++	// Skip the login page entirely and redirect straight to the OAuth2/OIDC
++	// provider when one is configured, unless the request opts out with
++	// ?autologin=false.
++	if redirectURL := oauth2AutoLoginRedirectURL(oauth2Providers, ctx.FormString("autologin") == "false"); redirectURL != "" {
++		ctx.Redirect(redirectURL)
++		return
++	}
++
+ 	ctx.Data["OAuth2Providers"] = oauth2Providers
+ 	ctx.Data["Title"] = ctx.Tr("sign_in")
+ 	ctx.Data["SignInLink"] = setting.AppSubURL + "/user/login"
+diff --git a/routers/web/auth/auth_test.go b/routers/web/auth/auth_test.go
+index 3ca31cb..8493b09 100644
+--- a/routers/web/auth/auth_test.go
++++ b/routers/web/auth/auth_test.go
+@@ -4,6 +4,7 @@
+ package auth
+ 
+ import (
++	"html/template"
+ 	"net/http"
+ 	"net/url"
+ 	"testing"
+@@ -11,11 +12,39 @@ import (
+ 	"forgejo.org/modules/setting"
+ 	"forgejo.org/modules/templates"
+ 	"forgejo.org/modules/test"
++	"forgejo.org/services/auth/source/oauth2"
+ 	"forgejo.org/services/contexttest"
+ 
+ 	"github.com/stretchr/testify/assert"
+ )
+ 
++// fakeOAuth2Provider is a minimal oauth2.Provider implementation for testing
++// the auto-login redirect decision without touching the database.
++type fakeOAuth2Provider struct {
++	displayName string
++}
++
++func (p fakeOAuth2Provider) Name() string                                 { return p.displayName }
++func (p fakeOAuth2Provider) DisplayName() string                          { return p.displayName }
++func (p fakeOAuth2Provider) IconHTML(size int) template.HTML              { return "" }
++func (p fakeOAuth2Provider) CustomURLSettings() *oauth2.CustomURLSettings { return nil }
++
++func TestOAuth2AutoLoginRedirectURL(t *testing.T) {
++	defer test.MockVariableValue(&setting.AppSubURL, "")()
++	providers := []oauth2.Provider{fakeOAuth2Provider{displayName: "my keycloak"}}
++
++	// No configured providers: render the page normally.
++	assert.Empty(t, oauth2AutoLoginRedirectURL(nil, false))
++	// Explicitly opted out via ?autologin=false: render the page normally.
++	assert.Empty(t, oauth2AutoLoginRedirectURL(providers, true))
++	// Provider configured and not opted out: redirect to it (display name is path-escaped).
++	assert.Equal(t, "/user/oauth2/my%20keycloak", oauth2AutoLoginRedirectURL(providers, false))
++
++	// AppSubURL is prepended.
++	setting.AppSubURL = "/sub"
++	assert.Equal(t, "/sub/user/oauth2/my%20keycloak", oauth2AutoLoginRedirectURL(providers, false))
++}
++
+ func TestUserLogin(t *testing.T) {
+ 	ctx, resp := contexttest.MockContext(t, "/user/login")
+ 	SignIn(ctx)
+diff --git a/routers/web/auth/oauth.go b/routers/web/auth/oauth.go
+index bbcb3eb..e19043c 100644
+--- a/routers/web/auth/oauth.go
++++ b/routers/web/auth/oauth.go
+@@ -1079,12 +1079,14 @@ func SignInOAuthCallback(ctx *context.Context) {
+ 			default:
+ 				ctx.Flash.Error(ctx.Tr("auth.oauth.signin.error"))
+ 			}
+-			ctx.Redirect(setting.AppSubURL + "/user/login")
++			// autologin=false so an OAuth failure lands back on the login form
++			// instead of being immediately auto-redirected into OAuth again.
++			ctx.Redirect(setting.AppSubURL + "/user/login?autologin=false")
+ 			return
+ 		}
+ 		if err, ok := err.(*go_oauth2.RetrieveError); ok {
+ 			ctx.Flash.Error("OAuth2 RetrieveError: " + err.Error())
+-			ctx.Redirect(setting.AppSubURL + "/user/login")
++			ctx.Redirect(setting.AppSubURL + "/user/login?autologin=false")
+ 			return
+ 		}
+ 		ctx.ServerError("UserSignIn", err)
+diff --git a/tests/integration/oauth_test.go b/tests/integration/oauth_test.go
+index effb8ea..74ac219 100644
+--- a/tests/integration/oauth_test.go
++++ b/tests/integration/oauth_test.go
+@@ -2122,12 +2122,37 @@ func TestSignInOAuthCallbackSignInRetrieveError(t *testing.T) {
+ 	sess := emptyTestSession(t)
+ 	resp := sess.MakeRequest(t, NewRequest(t, "GET", fmt.Sprintf("/user/oauth2/%s/callback?code=XYZ&state=XYZ", gitlabName)), http.StatusSeeOther)
+ 
+-	assert.Equal(t, "/user/login", test.RedirectURL(resp))
++	assert.Equal(t, "/user/login?autologin=false", test.RedirectURL(resp))
+ 	flashCookie := sess.GetCookie(app_context.CookieNameFlash)
+ 	assert.NotNil(t, flashCookie)
+ 	assert.Equal(t, "error%3DOAuth2%2BRetrieveError%253A%2Boauth2%253A%2Bcannot%2Bfetch%2Btoken%253A%2B404%2BNot%2BFound%250AResponse%253A%2Bcooked", flashCookie.Value)
+ }
+ 
++func TestSignInAutoRedirectToOAuth(t *testing.T) {
++	defer tests.PrepareTestEnv(t)()
++
++	gitlabName := "gitlab"
++	addAuthSource(t, authSourcePayloadGitLabCustom(gitlabName))
++
++	t.Run("redirects straight to the OAuth provider", func(t *testing.T) {
++		session := emptyTestSession(t)
++		resp := session.MakeRequest(t, NewRequest(t, "GET", "/user/login"), http.StatusSeeOther)
++		loc, err := resp.Result().Location()
++		require.NoError(t, err)
++		assert.Equal(t, setting.AppSubURL+"/user/oauth2/"+gitlabName, loc.Path)
++		// Not a silent SSO re-auth, so no prompt=none.
++		assert.Empty(t, loc.Query().Get("prompt"))
++	})
++
++	t.Run("autologin=false renders the login form instead", func(t *testing.T) {
++		session := emptyTestSession(t)
++		req := NewRequest(t, "GET", "/user/login?autologin=false")
++		resp := session.MakeRequest(t, req, http.StatusOK)
++		htmlDoc := NewHTMLParser(t, resp.Body)
++		htmlDoc.AssertElement(t, "form[action='/user/login']", true)
++	})
++}
++
+ func TestSignUpViaOAuthWithMissingNickname(t *testing.T) {
+ 	defer tests.PrepareTestEnv(t)()
+ 	// enable auto-creation of accounts via OAuth2 with "nickname" username
+-- 
+2.43.0
+
