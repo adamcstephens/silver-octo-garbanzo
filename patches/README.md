@@ -4,7 +4,7 @@ Custom patches applied on top of upstream projects
 ([Vikunja](https://github.com/go-vikunja/vikunja) and
 [Forgejo](https://codeberg.org/forgejo/forgejo)).
 
-## `oidc-auto-redirect-to-provider.patch`
+## `vikunja-oidc-auto-redirect-to-provider.patch`
 
 Upstream: [Vikunja](https://github.com/go-vikunja/vikunja)
 
