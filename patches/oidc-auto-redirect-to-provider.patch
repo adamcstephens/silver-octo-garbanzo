@@ -1,0 +1,27 @@
+diff --git a/frontend/src/views/user/Login.vue b/frontend/src/views/user/Login.vue
+index b6a1314..7a84604 100644
+--- a/frontend/src/views/user/Login.vue
++++ b/frontend/src/views/user/Login.vue
+@@ -191,11 +191,18 @@ onBeforeMount(() => {
+ 		return
+ 	}
+ 
+-	// When the login page offers nothing but a single OIDC provider, skip it
+-	// and send the user straight there.
++	// When the login page offers a single OIDC provider, skip it by default and
++	// send the user straight there. Opt out with ?redirectToProvider=false or
++	// ?autologin=false to show the regular Vikunja login page instead.
++	const params = new URLSearchParams(window.location.search)
++	const autoRedirectDisabled =
++		params.get('redirectToProvider') === 'false' ||
++		params.get('redirectToProvider') === '0' ||
++		params.get('autologin') === 'false' ||
++		params.get('autologin') === '0'
++
+ 	if (
+-		!localAuthEnabled.value &&
+-		!ldapAuthEnabled.value &&
++		!autoRedirectDisabled &&
+ 		hasOpenIdProviders.value &&
+ 		openidConnect.value.providers.length === 1
+ 	) {
